@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Container Packer</title>
+<meta name="claude:search" content="Internal tool that packs boxes of many product types into a shipping container. Enter container size and a table of SKUs with box dimensions and target counts; it computes a packing plan, reports utilization, and shows a rotatable 3D view. Similar to a 3D bin packing or container load planner.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+<style>
+  /* ---------- Colors (light theme, then dark theme) ---------- */
+  :root {
+    --bg: #fff;       --fg: #1d1d1f;   --muted: #6b6b70;
+    --card: #f4f4f6;  --border: #d8d8de;
+    --accent: #2f6fed; --bad: #c0392b;  --good: #1e8e4e;
+    box-sizing: border-box;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #17171a; --fg: #ececf0; --muted: #9a9aa3;
+      --card: #222226; --border: #38383f;
+      --accent: #6b9bff; --bad: #ff7b6b; --good: #4cc885;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #17171a; --fg: #ececf0; --muted: #9a9aa3;
+    --card: #222226; --border: #38383f;
+    --accent: #6b9bff; --bad: #ff7b6b; --good: #4cc885;
+  }
+
+  /* ---------- Layout ---------- */
+  html { scroll-padding-top: env(safe-area-inset-top, 0px); }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 1000px; margin: 0 auto; padding: 18px 16px 40px; }
+  h1 { font-size: 22px; margin: 0 0 2px; }
+  p.subtitle { color: var(--muted); margin: 0 0 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px; margin-bottom: 14px;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+
+  /* ---------- Form controls ---------- */
+  label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); gap: 3px; }
+  input[type=number] {
+    width: 92px; padding: 6px 8px; font-size: 14px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg); color: var(--fg);
+  }
+  textarea {
+    width: 100%; height: 130px; margin-top: 10px; padding: 8px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg); color: var(--fg);
+    font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+  }
+  button, .btn {
+    padding: 7px 13px; border-radius: 6px; font-size: 14px; cursor: pointer;
+    border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+
+  /* ---------- Results ---------- */
+  .stats { display: flex; flex-wrap: wrap; gap: 22px; }
+  .stat b { display: block; font-size: 22px; }
+  .stat span { font-size: 12px; color: var(--muted); }
+  #viewer {
+    width: 100%; height: 460px; display: block; cursor: grab;
+    border: 1px solid var(--border); border-radius: 10px; touch-action: none;
+  }
+  .table-wrap { overflow: auto; max-height: 340px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { padding: 5px 8px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+  th { position: sticky; top: 0; background: var(--card); }
+  th:first-child, td:first-child { text-align: left; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+  .short { color: var(--bad); }
+  .ok { color: var(--good); }
+  small { color: var(--muted); }
+</style>
+</head>
+
+<body>
+<main>
+  <h1>Container Packer</h1>
+  <p class="subtitle">Upright boxes only (2 orientations). Any unit works as long as it is consistent; defaults are centimetres for a 40 ft container.</p>
+
+  <!-- Inputs -->
+  <div class="card">
+    <div class="row">
+      <label>Length <input type="number" id="containerL" value="1203"></label>
+      <label>Width  <input type="number" id="containerW" value="235"></label>
+      <label>Height <input type="number" id="containerH" value="239"></label>
+      <label>Count tolerance ±% <input type="number" id="tolerance" value="10" min="0" max="100"></label>
+      <button class="primary" id="packButton">Pack</button>
+      <button id="sampleButton">Load sample data</button>
+      <label class="btn" style="flex-direction:row; color:var(--fg); font-size:14px">
+        Load CSV file <input type="file" id="fileInput" accept=".csv,.txt,.tsv" hidden>
+      </label>
+      <small id="status" style="align-self:center"></small>
+    </div>
+    <textarea id="csvInput" spellcheck="false" placeholder="sku,length,width,height,target_count&#10;WIDGET-A,40,30,25,120"></textarea>
+    <small>Columns: sku, length, width, height, target count. In Access: External Data → Export → Text File (comma delimited), then load it here or paste it in.</small>
+  </div>
+
+  <!-- Results (hidden until the first run) -->
+  <div class="card" id="statsCard" hidden><div class="stats" id="stats"></div></div>
+  <canvas id="viewer" hidden></canvas>
+  <div class="card" id="sliderCard" hidden style="margin-top:14px">
+    <label>Cut-away along length (drag to look inside)
+      <input type="range" id="cutSlider" min="0" max="100" value="100">
+    </label>
+    <small>Drag to rotate, scroll or pinch to zoom.</small>
+  </div>
+  <div class="card" id="tableCard" hidden>
+    <div style="margin-bottom:10px"><button id="exportButton">Export table to CSV</button></div>
+    <div class="table-wrap"><table id="resultTable"></table></div>
+  </div>
+</main>
+
+<script>
+/* =====================================================================
+   HOW THE PACKER WORKS (summary; details are commented in pack() below)
+
+   Coordinates: x = along container length, y = across width, z = up.
+   A box is stored as its corner (x, y, z) plus size (w, d, h).
+
+   1. Keep a sorted list of "candidate points": corners where a box could go.
+      Start with just the back-bottom-left corner (0, 0, 0).
+   2. To place a box, walk the points in order and take the first point
+      (and orientation) where the box fits: inside the container, not
+      overlapping anything, and at least 90% supported from below.
+   3. After placing, delete the point used and add three new ones: to the
+      right of the box, in front of it, and on top of it.
+   4. Phase 1 places every SKU up to its minimum count. Phase 2 fills
+      leftover space, always choosing the SKU furthest below its target.
+   5. The whole thing runs once per sort order (4 total); the best wins.
+   ===================================================================== */
+
+const $ = id => document.getElementById(id);
+const escapeHtml = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const EPS = 1e-4;  // tolerance for floating-point comparisons
+
+
+/* ---------------------------------------------------------------------
+   1. INPUT PARSING
+   --------------------------------------------------------------------- */
+
+/** Turns CSV/TSV text into [{sku, l, w, h, target}], skipping a header row and bad rows. */
+function parseCSV(text) {
+  const rows = text.trim().split(/\r?\n/)
+    .map(line => line.split(/[,\t;]/).map(cell => cell.trim().replace(/^"|"$/g, "")));
+  if (rows.length && isNaN(+rows[0][1])) rows.shift();   // header row: dimensions aren't numbers
+  return rows
+    .filter(r => r.length >= 5)
+    .map(r => ({ sku: r[0], l: +r[1], w: +r[2], h: +r[3], target: Math.round(+r[4]) }))
+    .filter(s => s.sku && s.l > 0 && s.w > 0 && s.h > 0 && s.target >= 0);
+}
+
+
+/* ---------------------------------------------------------------------
+   2. THE PACKER
+   (pack, validate and SORT_ORDERS are also copied into Web Workers via
+   toString(), so they must not use any variables except EPS and each other.)
+   --------------------------------------------------------------------- */
+
+/** Phase 1 orderings: each is a sort comparator over SKUs. One packing attempt per ordering. */
+const SORT_ORDERS = [
+  (a, b) => b.l * b.w - a.l * a.w,                          // largest footprint first
+  (a, b) => b.l * b.w * b.h - a.l * a.w * a.h,              // largest volume first
+  (a, b) => b.h - a.h,                                      // tallest first
+  (a, b) => Math.max(b.l, b.w) - Math.max(a.l, a.w)         // longest side first
+];
+
+/**
+ * Packs boxes into the container with one sort order.
+ * @param container  {L, W, H}
+ * @param skus       [{sku, l, w, h, target}]
+ * @param tolerance  0.1 means each SKU may be packed within +/-10% of its target
+ * @param compare    comparator deciding which SKUs are placed first in phase 1
+ * @param onProgress optional callback(boxCount) for progress reporting
+ * @returns {boxes, states, volume, score}
+ */
+function pack(container, skus, tolerance, compare, onProgress) {
+  // Per-SKU bookkeeping: allowed count range, how many placed, allowed orientations.
+  const states = skus.map((s, i) => ({
+    ...s,
+    index: i,
+    min: Math.ceil(s.target * (1 - tolerance) - 1e-9),
+    max: Math.floor(s.target * (1 + tolerance) + 1e-9),
+    placed: 0,
+    dead: false,   // true once one unit failed to fit (space only shrinks, so none will fit later)
+    // Upright only: footprint as length x width, or rotated 90 degrees. Height is fixed.
+    orientations: s.l === s.w ? [[s.l, s.w]] : [[s.l, s.w], [s.w, s.l]]
+  }));
+
+  const boxes = [];                        // placed boxes: {x, y, z, w, d, h, skuIndex}
+  let points = [{ x: 0, y: 0, z: 0 }];     // candidate corners, kept sorted
+
+  /** Can a box of footprint w x d and height h sit with its corner at point p? */
+  function fits(p, w, d, h) {
+    // 1. Must stay inside the container.
+    if (p.x + w > container.L + EPS || p.y + d > container.W + EPS || p.z + h > container.H + EPS) return false;
+
+    // On the floor counts as fully supported; otherwise add up area resting on box tops.
+    let supportedArea = p.z < EPS ? w * d : 0;
+
+    for (let k = 0; k < boxes.length; k++) {
+      const b = boxes[k];
+      // Skip boxes that don't overlap this footprint when viewed from above.
+      if (b.x >= p.x + w - EPS || b.x + b.w <= p.x + EPS ||
+          b.y >= p.y + d - EPS || b.y + b.d <= p.y + EPS) continue;
+
+      // 2. Footprints overlap, so heights must not overlap too.
+      if (b.z < p.z + h - EPS && b.z + b.h > p.z + EPS) return false;
+
+      // 3. Count overlap area with boxes whose top surface is exactly at our bottom.
+      if (p.z >= EPS && Math.abs(b.z + b.h - p.z) < EPS) {
+        supportedArea += (Math.min(b.x + b.w, p.x + w) - Math.max(b.x, p.x)) *
+                         (Math.min(b.y + b.d, p.y + d) - Math.max(b.y, p.y));
+      }
+    }
+    return supportedArea >= 0.9 * w * d - EPS;   // need at least 90% supported
+  }
+
+  /** Tries to place one unit of a SKU at the first point that works. Returns true if placed. */
+  function placeOne(sku) {
+    for (const p of points) {
+      for (const [w, d] of sku.orientations) {
+        if (!fits(p, w, d, sku.h)) continue;
+
+        const box = { x: p.x, y: p.y, z: p.z, w, d, h: sku.h, skuIndex: sku.index };
+        boxes.push(box);
+
+        // Remove every candidate point now inside the new box (this includes the one we used).
+        points = points.filter(q => !(
+          q.x >= box.x && q.x < box.x + w - EPS &&
+          q.y >= box.y && q.y < box.y + d - EPS &&
+          q.z >= box.z && q.z < box.z + box.h - EPS));
+
+        // Add new candidate points: right of, in front of, and on top of the new box.
+        const seen = new Set(points.map(q => q.x + "|" + q.y + "|" + q.z));
+        const fresh = [
+          { x: box.x + w, y: box.y,     z: box.z },
+          { x: box.x,     y: box.y + d, z: box.z },
+          { x: box.x,     y: box.y,     z: box.z + box.h }
+        ];
+        for (const q of fresh) {
+          const key = q.x + "|" + q.y + "|" + q.z;
+          const insideContainer = q.x < container.L - EPS && q.y < container.W - EPS && q.z < container.H - EPS;
+          if (!seen.has(key) && insideContainer) { seen.add(key); points.push(q); }
+        }
+
+        // Keep points ordered: back to front (x), then low to high (z), then left to right (y).
+        points.sort((a, b) => (a.x - b.x) || (a.z - b.z) || (a.y - b.y));
+
+        sku.placed++;
+        if (onProgress && (boxes.length & 63) === 0) onProgress(boxes.length);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // PHASE 1: place each SKU up to its minimum count, in the chosen order.
+  for (const sku of [...states].sort(compare)) {
+    for (let k = 0; k < sku.min && !sku.dead; k++) {
+      if (!placeOne(sku)) sku.dead = true;
+    }
+  }
+
+  // PHASE 2: fill leftover space, always taking the SKU furthest below its target.
+  for (;;) {
+    const candidates = states
+      .filter(s => !s.dead && s.placed < s.max)
+      .sort((a, b) => (a.placed / (a.target || 1)) - (b.placed / (b.target || 1)));
+    if (!candidates.length) break;
+    if (!placeOne(candidates[0])) candidates[0].dead = true;
+  }
+
+  // Score = packed volume, minus a heavy penalty for each unit missing from a SKU's minimum.
+  let volume = 0, penalty = 0;
+  for (const s of states) {
+    const unitVolume = s.l * s.w * s.h;
+    volume += s.placed * unitVolume;
+    penalty += Math.max(0, s.min - s.placed) * unitVolume * 3;
+  }
+  return { boxes, states, volume, score: volume - penalty };
+}
+
+/** Independent safety check: every box inside the container and no two boxes overlapping. */
+function validate(boxes, container) {
+  for (let i = 0; i < boxes.length; i++) {
+    const a = boxes[i];
+    if (a.x < -EPS || a.y < -EPS || a.z < -EPS ||
+        a.x + a.w > container.L + EPS || a.y + a.d > container.W + EPS || a.z + a.h > container.H + EPS) {
+      return "FAILED: box outside container";
+    }
+    for (let j = i + 1; j < boxes.length; j++) {
+      const b = boxes[j];
+      if (a.x < b.x + b.w - EPS && b.x < a.x + a.w - EPS &&
+          a.y < b.y + b.d - EPS && b.y < a.y + a.d - EPS &&
+          a.z < b.z + b.h - EPS && b.z < a.z + a.h - EPS) {
+        return "FAILED: overlapping boxes";
+      }
+    }
+  }
+  return "OK";
+}
+
+
+/* ---------------------------------------------------------------------
+   3. RUNNING THE PACKER (Web Workers, with a main-thread fallback)
+   --------------------------------------------------------------------- */
+
+let container;          // {L, W, H} for the current run
+let current;            // result currently displayed
+let workers = [];       // active Web Workers
+let busy = false;
+let runToken = 0;       // incremented on cancel so stale worker messages are ignored
+
+/** Reads the form, then starts packing. */
+function run() {
+  container = { L: +$("containerL").value, W: +$("containerW").value, H: +$("containerH").value };
+  const skus = parseCSV($("csvInput").value);
+  if (!(container.L > 0 && container.W > 0 && container.H > 0) || !skus.length) {
+    $("stats").innerHTML = "<span class='short'>Enter a valid container and at least one SKU row.</span>";
+    $("statsCard").hidden = false;
+    return;
+  }
+  startPack(skus, Math.max(0, +$("tolerance").value) / 100);
+}
+
+function cancel() {
+  runToken++;
+  workers.forEach(w => w.terminate());
+  workers = [];
+  busy = false;
+  $("packButton").disabled = false;
+  $("packButton").textContent = "Pack";
+  $("status").textContent = "";
+}
+
+/** Source code for a worker: copies of the packer functions plus a tiny message handler. */
+function workerSource() {
+  return "const EPS=" + EPS + ";" +
+    "const SORT_ORDERS=[" + SORT_ORDERS.map(f => f.toString()).join(",") + "];" +
+    pack.toString() + validate.toString() +
+    "onmessage=e=>{" +
+      "const {container,skus,tolerance,orderIndex}=e.data;" +
+      "const r=pack(container,skus,tolerance,SORT_ORDERS[orderIndex],n=>postMessage({type:'progress',n}));" +
+      "r.check=validate(r.boxes,container);" +
+      "postMessage({type:'done',result:r});" +
+    "};";
+}
+
+/** Runs every sort order in its own worker in parallel, then shows the best result. */
+function startPack(skus, tolerance) {
+  cancel();
+  const myToken = runToken;
+  busy = true;
+  $("packButton").textContent = "Cancel";
+  $("status").textContent = "Packing…";
+
+  const results = [];
+  const progress = SORT_ORDERS.map(() => 0);
+
+  // If workers are blocked, do the same work on the main thread (page may freeze briefly).
+  function fallback() {
+    cancel();
+    busy = true;
+    $("packButton").disabled = true;
+    $("packButton").textContent = "Packing…";
+    $("status").textContent = "Background workers unavailable; page may freeze briefly";
+    setTimeout(() => {
+      let best = null;
+      for (const order of SORT_ORDERS) {
+        const r = pack(container, skus, tolerance, order);
+        if (!best || r.score > best.score) best = r;
+      }
+      best.check = validate(best.boxes, container);
+      current = best;
+      showResult(best);
+      cancel();
+    }, 30);
+  }
+
+  function onWorkerDone(result) {
+    results.push(result);
+    if (results.length === SORT_ORDERS.length) {
+      const best = results.reduce((a, b) => (b.score > a.score ? b : a));
+      cancel();
+      current = best;
+      showResult(best);
+    }
+  }
+
+  try {
+    const url = URL.createObjectURL(new Blob([workerSource()], { type: "text/javascript" }));
+    SORT_ORDERS.forEach((_, orderIndex) => {
+      const worker = new Worker(url);
+      workers.push(worker);
+      worker.onmessage = e => {
+        if (myToken !== runToken) return;   // result from a cancelled run
+        if (e.data.type === "progress") {
+          progress[orderIndex] = e.data.n;
+          $("status").textContent = "Packing… up to " + Math.max(...progress) +
+            " boxes placed (" + SORT_ORDERS.length + " strategies in parallel)";
+        } else {
+          onWorkerDone(e.data.result);
+        }
+      };
+      worker.onerror = () => { if (myToken === runToken) fallback(); };
+      worker.postMessage({ container, skus, tolerance, orderIndex });
+    });
+  } catch (err) {
+    fallback();
+  }
+}
+
+
+/* ---------------------------------------------------------------------
+   4. RESULTS: stats, table, CSV export
+   --------------------------------------------------------------------- */
+
+const skuColor = index => `hsl(${(index * 137.5) % 360}, 55%, 55%)`;   // golden-angle hues stay distinct
+
+function showResult(result) {
+  const containerVolume = container.L * container.W * container.H;
+  const belowMin = result.states.filter(s => s.placed < s.min).length;
+
+  $("stats").innerHTML =
+    `<div class="stat"><b>${(100 * result.volume / containerVolume).toFixed(1)}%</b><span>volume utilization</span></div>
+     <div class="stat"><b>${result.boxes.length}</b><span>boxes packed</span></div>
+     <div class="stat"><b class="${belowMin ? "short" : "ok"}">${belowMin}</b><span>SKUs below minimum</span></div>
+     <div class="stat"><b class="${result.check === "OK" ? "ok" : "short"}">${result.check}</b><span>overlap / bounds check</span></div>`;
+
+  const header = "<tr><th>SKU</th><th>Target</th><th>Allowed</th><th>Packed</th><th>Δ vs target</th><th>Status</th></tr>";
+  const rows = result.states.map(s => {
+    const delta = s.target ? (100 * (s.placed - s.target) / s.target).toFixed(1) + "%" : "–";
+    const status = s.placed < s.min ? "short" : "ok";
+    return `<tr>
+      <td><span class="swatch" style="background:${skuColor(s.index)}"></span>${escapeHtml(s.sku)}</td>
+      <td>${s.target}</td><td>${s.min}–${s.max}</td><td>${s.placed}</td><td>${delta}</td>
+      <td class="${status}">${status}</td></tr>`;
+  }).join("");
+  $("resultTable").innerHTML = header + rows;
+
+  ["statsCard", "sliderCard", "tableCard"].forEach(id => $(id).hidden = false);
+  $("viewer").hidden = false;
+  $("cutSlider").value = 100;
+  drawBoxes(result);
+}
+
+/** Builds the per-SKU summary as CSV text. */
+function tableToCSV() {
+  const quote = v => typeof v === "string" ? '"' + v.replace(/"/g, '""') + '"' : v;
+  const rows = [["sku", "target", "min_allowed", "max_allowed", "packed", "delta_vs_target_pct", "status"]];
+  for (const s of current.states) {
+    rows.push([
+      s.sku, s.target, s.min, s.max, s.placed,
+      s.target ? +(100 * (s.placed - s.target) / s.target).toFixed(1) : "",
+      s.placed < s.min ? "short" : "ok"
+    ]);
+  }
+  return rows.map(r => r.map(quote).join(",")).join("\n");
+}
+
+/** Saves the CSV: uses the host page's download capability if present, else a normal browser download. */
+async function exportCSV() {
+  if (!current) return;
+  const csv = tableToCSV(), filename = "packing-summary.csv";
+  try {
+    const downloads = window.claude && await window.claude.use("downloads");
+    if (downloads) { await downloads.save({ filename, data: csv }); return; }
+  } catch (e) {
+    if (e && e.code === "declined") return;
+  }
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+
+/* ---------------------------------------------------------------------
+   5. 3D VIEWER (three.js)
+   Packer axes (x length, y width, z height) map to three.js (x, z, y)
+   because three.js treats Y as "up".
+   --------------------------------------------------------------------- */
+
+let renderer, scene, camera, boxGroup;
+let boxMeshes = [];
+let orbitAngle = -0.9, orbitTilt = 1.0, orbitDistance = 1, orbitCenter;
+
+function initViewer() {
+  const canvas = $("viewer");
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(40, 1, 1, 100000);
+  scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.55);
+  sun.position.set(1, 2, 1.5);
+  scene.add(sun);
+
+  // Mouse/touch: drag to rotate, wheel to zoom.
+  let last = null;
+  canvas.addEventListener("pointerdown", e => { last = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener("pointermove", e => {
+    if (!last) return;
+    orbitAngle -= (e.clientX - last[0]) * 0.007;
+    orbitTilt = Math.min(3.0, Math.max(0.1, orbitTilt - (e.clientY - last[1]) * 0.007));
+    last = [e.clientX, e.clientY];
+    renderScene();
+  });
+  canvas.addEventListener("pointerup", () => last = null);
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    orbitDistance *= Math.exp(e.deltaY * 0.001);
+    renderScene();
+  }, { passive: false });
+  addEventListener("resize", renderScene);
+}
+
+function drawBoxes(result) {
+  if (!renderer) initViewer();
+  if (boxGroup) scene.remove(boxGroup);
+  boxGroup = new THREE.Group();
+  boxMeshes = [];
+
+  // Container outline.
+  const outlineColor = getComputedStyle(document.documentElement).getPropertyValue("--fg").trim() || "#888";
+  const outline = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(container.L, container.H, container.W)),
+    new THREE.LineBasicMaterial({ color: outlineColor }));
+  outline.position.set(container.L / 2, container.H / 2, container.W / 2);
+  boxGroup.add(outline);
+
+  // One shared unit cube, scaled per box; one material per SKU.
+  const unitCube = new THREE.BoxGeometry(1, 1, 1);
+  const unitEdges = new THREE.EdgesGeometry(unitCube);
+  const edgeMaterial = new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.35 });
+  const materials = result.states.map(s => new THREE.MeshLambertMaterial({ color: new THREE.Color(skuColor(s.index)) }));
+
+  for (const b of result.boxes) {
+    const mesh = new THREE.Mesh(unitCube, materials[b.skuIndex]);
+    mesh.scale.set(b.w, b.h, b.d);
+    mesh.position.set(b.x + b.w / 2, b.z + b.h / 2, b.y + b.d / 2);
+    mesh.add(new THREE.LineSegments(unitEdges, edgeMaterial));
+    mesh.userData.frontEdge = b.x + b.w;   // used by the cut-away slider
+    boxGroup.add(mesh);
+    boxMeshes.push(mesh);
+  }
+  scene.add(boxGroup);
+
+  orbitCenter = new THREE.Vector3(container.L / 2, container.H / 2, container.W / 2);
+  orbitDistance = Math.max(container.L, container.W, container.H) * 1.5;
+  renderScene();
+}
+
+function renderScene() {
+  if (!renderer || $("viewer").hidden) return;
+  const canvas = $("viewer");
+  renderer.setPixelRatio(devicePixelRatio);
+  renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
+  camera.aspect = canvas.clientWidth / canvas.clientHeight;
+  camera.updateProjectionMatrix();
+  camera.position.set(
+    orbitCenter.x + orbitDistance * Math.sin(orbitTilt) * Math.cos(orbitAngle),
+    orbitCenter.y + orbitDistance * Math.cos(orbitTilt),
+    orbitCenter.z + orbitDistance * Math.sin(orbitTilt) * Math.sin(orbitAngle));
+  camera.lookAt(orbitCenter);
+  renderer.render(scene, camera);
+}
+
+
+/* ---------------------------------------------------------------------
+   6. SAMPLE DATA AND EVENT WIRING
+   --------------------------------------------------------------------- */
+
+/** Fills the textarea with 40 pseudo-random SKUs (seeded, so it is the same every time). */
+function loadSample() {
+  let seed = 7;
+  const random = () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+  const randInt = (lo, hi) => Math.round(lo + random() * (hi - lo));
+  let csv = "sku,length,width,height,target_count\n";
+  for (let i = 1; i <= 40; i++) {
+    csv += `SKU-${String(i).padStart(3, "0")},${randInt(20, 60)},${randInt(15, 40)},${randInt(10, 40)},${randInt(10, 80)}\n`;
+  }
+  $("csvInput").value = csv;
+}
+
+$("cutSlider").addEventListener("input", () => {
+  const cutoff = container.L * $("cutSlider").value / 100;
+  boxMeshes.forEach(m => m.visible = m.userData.frontEdge <= cutoff + EPS);
+  renderScene();
+});
+$("exportButton").onclick = exportCSV;
+$("packButton").onclick = () => busy ? cancel() : run();
+$("sampleButton").onclick = () => { loadSample(); run(); };
+$("fileInput").onchange = e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => { $("csvInput").value = reader.result; run(); };
+  reader.readAsText(file);
+};
+
+loadSample();
+</script>
+</body>
+</html>
