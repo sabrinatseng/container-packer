@@ -87,14 +87,14 @@
 <body>
 <main>
   <h1>Container Packer</h1>
-  <p class="subtitle">Upright boxes only (2 orientations). Any unit works as long as it is consistent; defaults are centimetres for a 40 ft container.</p>
+  <p class="subtitle">Upright boxes only (2 orientations). Any unit works as long as it is consistent; defaults are inches for a 40 ft container.</p>
 
   <!-- Inputs -->
   <div class="card">
     <div class="row">
-      <label>Length <input type="number" id="containerL" value="1203"></label>
-      <label>Width  <input type="number" id="containerW" value="235"></label>
-      <label>Height <input type="number" id="containerH" value="239"></label>
+      <label>Length <input type="number" id="containerL" value="473.7" step="any"></label>
+      <label>Width  <input type="number" id="containerW" value="92.6" step="any"></label>
+      <label>Height <input type="number" id="containerH" value="94" step="any"></label>
       <label>Count tolerance ±% <input type="number" id="tolerance" value="10" min="0" max="100"></label>
       <button class="primary" id="packButton">Pack</button>
       <button id="sampleButton">Load sample data</button>
@@ -104,6 +104,7 @@
       <small id="status" style="align-self:center"></small>
     </div>
     <textarea id="csvInput" spellcheck="false" placeholder="sku,length,width,height,target_count&#10;WIDGET-A,40,30,25,120"></textarea>
+    <div id="volumeLabel" style="margin-top:8px; font-size:13px"></div>
     <small>Columns: sku, length, width, height, target count. In Access: External Data → Export → Text File (comma delimited), then load it here or paste it in.</small>
   </div>
 
@@ -326,6 +327,7 @@ let runToken = 0;       // incremented on cancel so stale worker messages are ig
 /** Reads the form, then starts packing. */
 function run() {
   container = { L: +$("containerL").value, W: +$("containerW").value, H: +$("containerH").value };
+  updateVolumeLabel();   // sample/file loads set the textarea without firing an input event
   const skus = parseCSV($("csvInput").value);
   if (!(container.L > 0 && container.W > 0 && container.H > 0) || !skus.length) {
     $("stats").innerHTML = "<span class='short'>Enter a valid container and at least one SKU row.</span>";
@@ -432,9 +434,11 @@ const skuColor = index => `hsl(${(index * 137.5) % 360}, 55%, 55%)`;   // golden
 function showResult(result) {
   const containerVolume = container.L * container.W * container.H;
   const belowMin = result.states.filter(s => s.placed < s.min).length;
+  const targetPct = 100 * result.states.reduce((a, s) => a + s.l * s.w * s.h * s.target, 0) / containerVolume;
 
   $("stats").innerHTML =
     `<div class="stat"><b>${(100 * result.volume / containerVolume).toFixed(1)}%</b><span>volume utilization</span></div>
+     <div class="stat"><b class="${targetPct > 100 ? "short" : ""}">${targetPct.toFixed(1)}%</b><span>target volume vs container</span></div>
      <div class="stat"><b>${result.boxes.length}</b><span>boxes packed</span></div>
      <div class="stat"><b class="${belowMin ? "short" : "ok"}">${belowMin}</b><span>SKUs below minimum</span></div>
      <div class="stat"><b class="${result.check === "OK" ? "ok" : "short"}">${result.check}</b><span>overlap / bounds check</span></div>`;
@@ -596,7 +600,7 @@ function loadSample() {
   const randInt = (lo, hi) => Math.round(lo + random() * (hi - lo));
   let csv = "sku,length,width,height,target_count\n";
   for (let i = 1; i <= 40; i++) {
-    csv += `SKU-${String(i).padStart(3, "0")},${randInt(20, 60)},${randInt(15, 40)},${randInt(10, 40)},${randInt(10, 80)}\n`;
+    csv += `SKU-${String(i).padStart(3, "0")},${randInt(8, 24)},${randInt(6, 16)},${randInt(4, 16)},${randInt(10, 80)}\n`;
   }
   $("csvInput").value = csv;
 }
@@ -617,7 +621,22 @@ $("fileInput").onchange = e => {
   reader.readAsText(file);
 };
 
+/** Live feasibility label: total volume of all target boxes vs container volume (ignores packing waste). */
+function updateVolumeLabel() {
+  const el = $("volumeLabel");
+  const containerVolume = +$("containerL").value * +$("containerW").value * +$("containerH").value;
+  const skus = parseCSV($("csvInput").value);
+  if (!(containerVolume > 0) || !skus.length) { el.textContent = ""; return; }
+  const needed = skus.reduce((sum, s) => sum + s.l * s.w * s.h * s.target, 0);
+  const pct = 100 * needed / containerVolume;
+  el.className = pct > 100 ? "short" : "";
+  el.textContent = `Target boxes need ${pct.toFixed(1)}% of the container's volume (volume only, ignoring packing waste)` +
+    (pct > 100 ? ": they cannot all fit." : ".");
+}
+["csvInput", "containerL", "containerW", "containerH"].forEach(id => $(id).addEventListener("input", updateVolumeLabel));
+
 loadSample();
+updateVolumeLabel();
 </script>
 </body>
 </html>
