@@ -29,7 +29,7 @@ Output: a packing plan whose per-SKU counts stay within `target * (1 ± toleranc
 ## Hard constraints (do not change without asking the user)
 
 - **Volume-limited only.** Weight is intentionally ignored.
-- **Upright boxes only.** Exactly 2 orientations per box: `l x w` or `w x l`. Height `h` never changes. A square footprint has one orientation.
+- **Upright by default.** 2 orientations per box: `l x w` or `w x l`, with height `h` unchanged. A square footprint has one. Only SKUs flagged `can_tip` (optional 6th CSV column, `yes`/`no`, blank = no) may be tipped onto a side, and only in the optional final phase 3, only on top of other boxes (`z > 0`), and only when the "Allow tipping" checkbox is on. Fragile SKUs must never be tipped, so the default is no.
 - **Support rule.** A box not on the floor must have at least 90% of its underside resting on other boxes' tops.
 - **Counts are bands, not exact.** Each SKU has `min = ceil(target*(1-tol))` and `max = floor(target*(1+tol))`.
 - **No data leaves the browser.** Do not add network calls that send user data anywhere. The only external request is loading three.js from cdnjs.
@@ -44,7 +44,7 @@ three.js uses Y-up, so the viewer maps packer `(x, y, z)` to three.js `(x, z, y)
 
 The `<script>` is divided into numbered sections:
 
-1. **Input parsing**: `parseCSV()`. Accepts comma, tab or semicolon separators, with an optional header row. Columns: `sku, length, width, height, target_count`.
+1. **Input parsing**: `parseCSV()`. Accepts comma, tab or semicolon separators, with an optional header row. Columns: `sku, length, width, height, target_count[, can_tip]`.
 2. **The packer**: `pack()`, `validate()`, `SORT_ORDERS`.
 3. **Running the packer**: `run()`, `startPack()`, `cancel()`, `workerSource()`. Runs each sort order in its own Web Worker, with a main-thread fallback.
 4. **Results**: `showResult()`, `tableToCSV()`, `exportCSV()`.
@@ -59,16 +59,16 @@ Greedy first-fit with "candidate points":
 2. To place a box, walk the points in order and take the first `(point, orientation)` where `fits()` is true: inside the container, no overlap with any placed box, at least 90% supported.
 3. After placing, remove candidate points inside the new box and add three new ones: right of it `(x+w, y, z)`, in front `(x, y+d, z)`, on top `(x, y, z+h)`.
 4. Points are sorted by `x`, then `z`, then `y`. This fills the container like a wall from the back, floor upward, which is also easy to load.
-5. **Phase 1** places every SKU up to its `min` count, SKUs ordered by the current comparator. **Phase 2** repeatedly places one more unit of the SKU with the lowest `placed/target` ratio until all SKUs are at `max` or cannot fit.
+5. **Phase 1** places every SKU up to its `min` count, SKUs ordered by the current comparator. **Phase 2** repeatedly places one more unit of the SKU with the lowest `placed/target` ratio until all SKUs are at `max` or cannot fit. **Phase 3** (only with tipping allowed) repeatedly tips one more unit of a `can_tip` SKU into leftover headroom: SKUs below their minimum first, then lowest `placed/target`. Tipped boxes get the usual overlap and 90% support checks and are marked `tipped: true`.
 6. A SKU is marked `dead` the first time one of its units fails to fit. This is valid because free space only shrinks.
 7. Score = packed volume minus 3x the volume of any units missing from a SKU's minimum. The best of the 4 sort orders wins.
 
-Results look like `{boxes, states, volume, score, check}`. `states` holds per-SKU `{sku, l, w, h, target, index, min, max, placed, dead, orientations}`.
+Results look like `{boxes, states, volume, score, tipped, check}`. `states` holds per-SKU `{sku, l, w, h, target, index, min, max, placed, dead, orientations}`.
 
 ## Invariants and gotchas
 
 - **Worker serialization.** `pack`, `validate` and `SORT_ORDERS` are copied into Web Workers using `Function.prototype.toString()` (see `workerSource()`). Therefore **inside those functions, reference only `EPS` and each other.** Do not use `$()`, `document`, `container` (the global), `current`, or any other page variable. A new helper used by `pack()` must either be defined inside `pack()` or be added to `workerSource()` as well.
-- **Worker messages.** Workers must send only structured-cloneable data (no functions, DOM nodes).
+- **Worker messages.** Workers must send only structured-cloneable data (no functions, DOM nodes). Any new option that `pack()` needs (like `allowTip`) must be added to the `postMessage` in `startPack()`, the destructuring in `workerSource()`, and the main-thread fallback call.
 - **Floating point.** All geometric comparisons use `EPS` (`1e-4`). Keep using it.
 - **Performance.** `fits()` scans every placed box, so cost grows roughly quadratically with box count. It is the hot loop. Keep it allocation-free (plain indexed `for` loops, no closures inside).
 - **Sort order of points matters.** Changing the point sort changes the loading pattern and utilization. Treat that as a behavior change, not a refactor.
@@ -92,7 +92,7 @@ There is no test framework. To check a change:
 - Plain JavaScript, no framework, no bundler, no TypeScript.
 - Keep comments explaining *why*, especially in `pack()`.
 - Keep the UI theme-aware: colors come from the CSS variables at the top of the file, with light and dark values.
-- Preserve the CSV column order and the output CSV columns (`sku, target, min_allowed, max_allowed, packed, delta_vs_target_pct, status`) unless asked, since the user may have downstream spreadsheets.
+- Preserve the CSV column order and the output CSV columns (`sku, target, min_allowed, max_allowed, packed, delta_vs_target_pct, status, tipped`) unless asked, since the user may have downstream spreadsheets.
 
 ## Known limitations
 

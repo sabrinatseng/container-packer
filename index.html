@@ -87,7 +87,7 @@
 <body>
 <main>
   <h1>Container Packer</h1>
-  <p class="subtitle">Upright boxes only (2 orientations). Any unit works as long as it is consistent; defaults are inches for a 40 ft container.</p>
+  <p class="subtitle">Boxes stay upright (2 orientations), except items flagged can_tip, which may be tipped onto their sides as a final pass. Any unit works as long as it is consistent; defaults are inches for a 40 ft container.</p>
 
   <!-- Inputs -->
   <div class="card">
@@ -96,6 +96,9 @@
       <label>Width  <input type="number" id="containerW" value="92.6" step="any"></label>
       <label>Height <input type="number" id="containerH" value="94" step="any"></label>
       <label>Count tolerance ±% <input type="number" id="tolerance" value="10" min="0" max="100"></label>
+      <label style="flex-direction:row; align-items:center; gap:6px; color:var(--fg); font-size:14px">
+        <input type="checkbox" id="allowTip" checked> Allow tipping as a final pass
+      </label>
       <button class="primary" id="packButton">Pack</button>
       <button id="sampleButton">Load sample data</button>
       <label class="btn" style="flex-direction:row; color:var(--fg); font-size:14px">
@@ -103,9 +106,9 @@
       </label>
       <small id="status" style="align-self:center"></small>
     </div>
-    <textarea id="csvInput" spellcheck="false" placeholder="sku,length,width,height,target_count&#10;WIDGET-A,40,30,25,120"></textarea>
+    <textarea id="csvInput" spellcheck="false" placeholder="sku,length,width,height,target_count,can_tip&#10;WIDGET-A,16,12,10,120,no"></textarea>
     <div id="volumeLabel" style="margin-top:8px; font-size:13px"></div>
-    <small>Columns: sku, length, width, height, target count. In Access: External Data → Export → Text File (comma delimited), then load it here or paste it in.</small>
+    <small>Columns: sku, length, width, height, target count, can_tip (optional: yes/no, blank = no). In Access: External Data → Export → Text File (comma delimited), then load it here or paste it in.</small>
   </div>
 
   <!-- Results (hidden until the first run) -->
@@ -115,7 +118,7 @@
     <label>Cut-away along length (drag to look inside)
       <input type="range" id="cutSlider" min="0" max="100" value="100">
     </label>
-    <small>Drag to rotate, scroll or pinch to zoom.</small>
+    <small>Drag to rotate, scroll or pinch to zoom. Tipped boxes have orange outlines.</small>
   </div>
   <div class="card" id="tableCard" hidden>
     <div style="margin-bottom:10px"><button id="exportButton">Export table to CSV</button></div>
@@ -139,6 +142,8 @@
       right of the box, in front of it, and on top of it.
    4. Phase 1 places every SKU up to its minimum count. Phase 2 fills
       leftover space, always choosing the SKU furthest below its target.
+      Phase 3 (optional) tips SKUs flagged can_tip onto their sides to
+      fill leftover headroom on top of other boxes.
    5. The whole thing runs once per sort order (4 total); the best wins.
    ===================================================================== */
 
@@ -151,14 +156,14 @@ const EPS = 1e-4;  // tolerance for floating-point comparisons
    1. INPUT PARSING
    --------------------------------------------------------------------- */
 
-/** Turns CSV/TSV text into [{sku, l, w, h, target}], skipping a header row and bad rows. */
+/** Turns CSV/TSV text into [{sku, l, w, h, target, canTip}], skipping a header row and bad rows. */
 function parseCSV(text) {
   const rows = text.trim().split(/\r?\n/)
     .map(line => line.split(/[,\t;]/).map(cell => cell.trim().replace(/^"|"$/g, "")));
   if (rows.length && isNaN(+rows[0][1])) rows.shift();   // header row: dimensions aren't numbers
   return rows
     .filter(r => r.length >= 5)
-    .map(r => ({ sku: r[0], l: +r[1], w: +r[2], h: +r[3], target: Math.round(+r[4]) }))
+    .map(r => ({ sku: r[0], l: +r[1], w: +r[2], h: +r[3], target: Math.round(+r[4]), canTip: /^(y|yes|true|1)$/i.test(r[5] || "") }))
     .filter(s => s.sku && s.l > 0 && s.w > 0 && s.h > 0 && s.target >= 0);
 }
 
@@ -184,9 +189,10 @@ const SORT_ORDERS = [
  * @param tolerance  0.1 means each SKU may be packed within +/-10% of its target
  * @param compare    comparator deciding which SKUs are placed first in phase 1
  * @param onProgress optional callback(boxCount) for progress reporting
- * @returns {boxes, states, volume, score}
+ * @param allowTip   if true, SKUs with canTip may be tipped onto their sides in phase 3
+ * @returns {boxes, states, volume, score, tipped}
  */
-function pack(container, skus, tolerance, compare, onProgress) {
+function pack(container, skus, tolerance, compare, onProgress, allowTip) {
   // Per-SKU bookkeeping: allowed count range, how many placed, allowed orientations.
   const states = skus.map((s, i) => ({
     ...s,
@@ -194,10 +200,31 @@ function pack(container, skus, tolerance, compare, onProgress) {
     min: Math.ceil(s.target * (1 - tolerance) - 1e-9),
     max: Math.floor(s.target * (1 + tolerance) + 1e-9),
     placed: 0,
-    dead: false,   // true once one unit failed to fit (space only shrinks, so none will fit later)
-    // Upright only: footprint as length x width, or rotated 90 degrees. Height is fixed.
-    orientations: s.l === s.w ? [[s.l, s.w]] : [[s.l, s.w], [s.w, s.l]]
+    tipped: 0,       // how many placed units are tipped onto a side
+    dead: false,     // true once one unit failed to fit (space only shrinks, so none will fit later)
+    tipDead: false,  // the same flag for phase 3
+    // Each orientation is [footprintX, footprintY, height]. Upright: the height never changes.
+    orientations: uniqueOrientations(s, false),
+    // Tipped (lying on a side): only for SKUs flagged can_tip, and only used in phase 3.
+    tipOrientations: allowTip && s.canTip ? uniqueOrientations(s, true) : []
   }));
+
+  /** The distinct [footprintX, footprintY, height] orientations of a box: upright ones or tipped ones. */
+  function uniqueOrientations(s, tipped) {
+    const dims = [s.l, s.w, s.h];
+    const perms = [[0, 1, 2], [1, 0, 2], [0, 2, 1], [2, 0, 1], [1, 2, 0], [2, 1, 0]];  // indexes into dims
+    const all = perms.map(([a, b, c]) => ({ o: [dims[a], dims[b], dims[c]], upright: c === 2 }));
+    const uprightKeys = new Set(all.filter(x => x.upright).map(x => x.o.join("|")));
+    const out = [], seen = new Set();
+    for (const { o, upright } of all) {
+      if (upright === tipped) continue;
+      const key = o.join("|");
+      if (seen.has(key) || (tipped && uprightKeys.has(key))) continue;   // skip duplicates (e.g. square sides)
+      seen.add(key);
+      out.push(o);
+    }
+    return out;
+  }
 
   const boxes = [];                        // placed boxes: {x, y, z, w, d, h, skuIndex}
   let points = [{ x: 0, y: 0, z: 0 }];     // candidate corners, kept sorted
@@ -228,13 +255,19 @@ function pack(container, skus, tolerance, compare, onProgress) {
     return supportedArea >= 0.9 * w * d - EPS;   // need at least 90% supported
   }
 
-  /** Tries to place one unit of a SKU at the first point that works. Returns true if placed. */
-  function placeOne(sku) {
+  /**
+   * Tries to place one unit of a SKU at the first point that works. Returns true if placed.
+   * tipped = false: upright orientations, anywhere.
+   * tipped = true: tipped orientations only, and only on top of other boxes (z > 0), to fill headroom.
+   */
+  function placeOne(sku, tipped) {
+    const orientations = tipped ? sku.tipOrientations : sku.orientations;
     for (const p of points) {
-      for (const [w, d] of sku.orientations) {
-        if (!fits(p, w, d, sku.h)) continue;
+      if (tipped && p.z < EPS) continue;
+      for (const [w, d, h] of orientations) {
+        if (!fits(p, w, d, h)) continue;
 
-        const box = { x: p.x, y: p.y, z: p.z, w, d, h: sku.h, skuIndex: sku.index };
+        const box = { x: p.x, y: p.y, z: p.z, w, d, h, skuIndex: sku.index, tipped };
         boxes.push(box);
 
         // Remove every candidate point now inside the new box (this includes the one we used).
@@ -260,6 +293,7 @@ function pack(container, skus, tolerance, compare, onProgress) {
         points.sort((a, b) => (a.x - b.x) || (a.z - b.z) || (a.y - b.y));
 
         sku.placed++;
+        if (tipped) sku.tipped++;
         if (onProgress && (boxes.length & 63) === 0) onProgress(boxes.length);
         return true;
       }
@@ -270,7 +304,7 @@ function pack(container, skus, tolerance, compare, onProgress) {
   // PHASE 1: place each SKU up to its minimum count, in the chosen order.
   for (const sku of [...states].sort(compare)) {
     for (let k = 0; k < sku.min && !sku.dead; k++) {
-      if (!placeOne(sku)) sku.dead = true;
+      if (!placeOne(sku, false)) sku.dead = true;
     }
   }
 
@@ -280,7 +314,18 @@ function pack(container, skus, tolerance, compare, onProgress) {
       .filter(s => !s.dead && s.placed < s.max)
       .sort((a, b) => (a.placed / (a.target || 1)) - (b.placed / (b.target || 1)));
     if (!candidates.length) break;
-    if (!placeOne(candidates[0])) candidates[0].dead = true;
+    if (!placeOne(candidates[0], false)) candidates[0].dead = true;
+  }
+
+  // PHASE 3 (optional): tip boxes onto their sides to fill leftover headroom.
+  // Only SKUs flagged can_tip take part. Units still below their minimum come first.
+  for (;;) {
+    const candidates = states
+      .filter(s => s.tipOrientations.length && !s.tipDead && s.placed < s.max)
+      .sort((a, b) => ((a.placed >= a.min) - (b.placed >= b.min)) ||
+                      (a.placed / (a.target || 1)) - (b.placed / (b.target || 1)));
+    if (!candidates.length) break;
+    if (!placeOne(candidates[0], true)) candidates[0].tipDead = true;
   }
 
   // Score = packed volume, minus a heavy penalty for each unit missing from a SKU's minimum.
@@ -290,7 +335,7 @@ function pack(container, skus, tolerance, compare, onProgress) {
     volume += s.placed * unitVolume;
     penalty += Math.max(0, s.min - s.placed) * unitVolume * 3;
   }
-  return { boxes, states, volume, score: volume - penalty };
+  return { boxes, states, volume, score: volume - penalty, tipped: boxes.filter(b => b.tipped).length };
 }
 
 /** Independent safety check: every box inside the container and no two boxes overlapping. */
@@ -353,8 +398,8 @@ function workerSource() {
     "const SORT_ORDERS=[" + SORT_ORDERS.map(f => f.toString()).join(",") + "];" +
     pack.toString() + validate.toString() +
     "onmessage=e=>{" +
-      "const {container,skus,tolerance,orderIndex}=e.data;" +
-      "const r=pack(container,skus,tolerance,SORT_ORDERS[orderIndex],n=>postMessage({type:'progress',n}));" +
+      "const {container,skus,tolerance,orderIndex,allowTip}=e.data;" +
+      "const r=pack(container,skus,tolerance,SORT_ORDERS[orderIndex],n=>postMessage({type:'progress',n}),allowTip);" +
       "r.check=validate(r.boxes,container);" +
       "postMessage({type:'done',result:r});" +
     "};";
@@ -368,6 +413,7 @@ function startPack(skus, tolerance) {
   $("packButton").textContent = "Cancel";
   $("status").textContent = "Packing…";
 
+  const allowTip = $("allowTip").checked;
   const results = [];
   const progress = SORT_ORDERS.map(() => 0);
 
@@ -381,7 +427,7 @@ function startPack(skus, tolerance) {
     setTimeout(() => {
       let best = null;
       for (const order of SORT_ORDERS) {
-        const r = pack(container, skus, tolerance, order);
+        const r = pack(container, skus, tolerance, order, null, allowTip);
         if (!best || r.score > best.score) best = r;
       }
       best.check = validate(best.boxes, container);
@@ -417,7 +463,7 @@ function startPack(skus, tolerance) {
         }
       };
       worker.onerror = () => { if (myToken === runToken) fallback(); };
-      worker.postMessage({ container, skus, tolerance, orderIndex });
+      worker.postMessage({ container, skus, tolerance, orderIndex, allowTip });
     });
   } catch (err) {
     fallback();
@@ -440,16 +486,17 @@ function showResult(result) {
     `<div class="stat"><b>${(100 * result.volume / containerVolume).toFixed(1)}%</b><span>volume utilization</span></div>
      <div class="stat"><b class="${targetPct > 100 ? "short" : ""}">${targetPct.toFixed(1)}%</b><span>target volume vs container</span></div>
      <div class="stat"><b>${result.boxes.length}</b><span>boxes packed</span></div>
+     <div class="stat"><b>${result.tipped}</b><span>boxes tipped</span></div>
      <div class="stat"><b class="${belowMin ? "short" : "ok"}">${belowMin}</b><span>SKUs below minimum</span></div>
      <div class="stat"><b class="${result.check === "OK" ? "ok" : "short"}">${result.check}</b><span>overlap / bounds check</span></div>`;
 
-  const header = "<tr><th>SKU</th><th>Target</th><th>Allowed</th><th>Packed</th><th>Δ vs target</th><th>Status</th></tr>";
+  const header = "<tr><th>SKU</th><th>Target</th><th>Allowed</th><th>Packed</th><th>Tipped</th><th>Δ vs target</th><th>Status</th></tr>";
   const rows = result.states.map(s => {
     const delta = s.target ? (100 * (s.placed - s.target) / s.target).toFixed(1) + "%" : "–";
     const status = s.placed < s.min ? "short" : "ok";
     return `<tr>
       <td><span class="swatch" style="background:${skuColor(s.index)}"></span>${escapeHtml(s.sku)}</td>
-      <td>${s.target}</td><td>${s.min}–${s.max}</td><td>${s.placed}</td><td>${delta}</td>
+      <td>${s.target}</td><td>${s.min}–${s.max}</td><td>${s.placed}</td><td>${s.tipped || ""}</td><td>${delta}</td>
       <td class="${status}">${status}</td></tr>`;
   }).join("");
   $("resultTable").innerHTML = header + rows;
@@ -463,12 +510,13 @@ function showResult(result) {
 /** Builds the per-SKU summary as CSV text. */
 function tableToCSV() {
   const quote = v => typeof v === "string" ? '"' + v.replace(/"/g, '""') + '"' : v;
-  const rows = [["sku", "target", "min_allowed", "max_allowed", "packed", "delta_vs_target_pct", "status"]];
+  const rows = [["sku", "target", "min_allowed", "max_allowed", "packed", "delta_vs_target_pct", "status", "tipped"]];
   for (const s of current.states) {
     rows.push([
       s.sku, s.target, s.min, s.max, s.placed,
       s.target ? +(100 * (s.placed - s.target) / s.target).toFixed(1) : "",
-      s.placed < s.min ? "short" : "ok"
+      s.placed < s.min ? "short" : "ok",
+      s.tipped
     ]);
   }
   return rows.map(r => r.map(quote).join(",")).join("\n");
@@ -551,12 +599,15 @@ function drawBoxes(result) {
   const unitEdges = new THREE.EdgesGeometry(unitCube);
   const edgeMaterial = new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.35 });
   const materials = result.states.map(s => new THREE.MeshLambertMaterial({ color: new THREE.Color(skuColor(s.index)) }));
+  // Tipped boxes: same color with a warm glow and orange outline so they stand out.
+  const tippedMaterials = result.states.map(s => new THREE.MeshLambertMaterial({ color: new THREE.Color(skuColor(s.index)), emissive: new THREE.Color(0x5a3000) }));
+  const tippedEdgeMaterial = new THREE.LineBasicMaterial({ color: 0xff6a00 });
 
   for (const b of result.boxes) {
-    const mesh = new THREE.Mesh(unitCube, materials[b.skuIndex]);
+    const mesh = new THREE.Mesh(unitCube, (b.tipped ? tippedMaterials : materials)[b.skuIndex]);
     mesh.scale.set(b.w, b.h, b.d);
     mesh.position.set(b.x + b.w / 2, b.z + b.h / 2, b.y + b.d / 2);
-    mesh.add(new THREE.LineSegments(unitEdges, edgeMaterial));
+    mesh.add(new THREE.LineSegments(unitEdges, b.tipped ? tippedEdgeMaterial : edgeMaterial));
     mesh.userData.frontEdge = b.x + b.w;   // used by the cut-away slider
     boxGroup.add(mesh);
     boxMeshes.push(mesh);
@@ -598,9 +649,9 @@ function loadSample() {
     return ((t ^ t >>> 14) >>> 0) / 4294967296;
   };
   const randInt = (lo, hi) => Math.round(lo + random() * (hi - lo));
-  let csv = "sku,length,width,height,target_count\n";
+  let csv = "sku,length,width,height,target_count,can_tip\n";
   for (let i = 1; i <= 40; i++) {
-    csv += `SKU-${String(i).padStart(3, "0")},${randInt(8, 24)},${randInt(6, 16)},${randInt(4, 16)},${randInt(10, 80)}\n`;
+    csv += `SKU-${String(i).padStart(3, "0")},${randInt(8, 24)},${randInt(6, 16)},${randInt(4, 16)},${randInt(10, 80)},${random() < 0.3 ? "yes" : "no"}\n`;
   }
   $("csvInput").value = csv;
 }
